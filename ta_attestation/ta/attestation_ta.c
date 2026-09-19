@@ -1,10 +1,9 @@
 #include <tee_internal_api.h>
 #include <tee_internal_api_extensions.h>
 #include <string.h>
+#include <stdbool.h>
 #include "attestation_ta.h"
-
-/* Object ID for the persistent monotonic rollback counter */
-static const char ROLLBACK_OBJ_ID[] = "fw_version_counter";
+#include "rollback_defense.h"
 
 /* NOTE: for a real deployment, generate a device keypair once and store it
  * in secure storage (TEE_CreatePersistentObject) rather than hardcoding.
@@ -37,80 +36,6 @@ static TEE_Result generate_or_load_key(void)
     }
 
     return res;
-}
-
-/* ---- Rollback counter (secure storage backed) ---- */
-
-static TEE_Result read_stored_version(uint32_t *version)
-{
-    TEE_ObjectHandle obj;
-    TEE_Result res;
-    size_t read_bytes;
-    uint32_t read_val = 0;
-
-    res = TEE_OpenPersistentObject(TEE_STORAGE_PRIVATE,
-                                    ROLLBACK_OBJ_ID, sizeof(ROLLBACK_OBJ_ID),
-                                    TEE_DATA_FLAG_ACCESS_READ, &obj);
-    if (res == TEE_ERROR_ITEM_NOT_FOUND) {
-        *version = 0; /* first boot, nothing recorded yet */
-        return TEE_SUCCESS;
-    }
-    if (res != TEE_SUCCESS)
-        return res;
-
-    res = TEE_ReadObjectData(obj, &read_val, sizeof(read_val), &read_bytes);
-    TEE_CloseObject(obj);
-    if (res != TEE_SUCCESS || read_bytes != sizeof(read_val))
-        return TEE_ERROR_CORRUPT_OBJECT;
-
-    *version = read_val;
-    return TEE_SUCCESS;
-}
-
-static TEE_Result write_stored_version(uint32_t version)
-{
-    TEE_ObjectHandle obj;
-    TEE_Result res;
-
-    res = TEE_CreatePersistentObject(TEE_STORAGE_PRIVATE,
-                                      ROLLBACK_OBJ_ID, sizeof(ROLLBACK_OBJ_ID),
-                                      TEE_DATA_FLAG_ACCESS_WRITE |
-                                      TEE_DATA_FLAG_OVERWRITE,
-                                      TEE_HANDLE_NULL,
-                                      &version, sizeof(version),
-                                      &obj);
-    if (res != TEE_SUCCESS)
-        return res;
-
-    TEE_CloseObject(obj);
-    return TEE_SUCCESS;
-}
-
-/* Returns TEE_SUCCESS + *status=1 if incoming_version is acceptable
- * (equal or greater than stored). Rejects (status=0) on rollback attempt. */
-static TEE_Result check_and_update_rollback(uint32_t incoming_version,
-                                             uint8_t *status)
-{
-    TEE_Result res;
-    uint32_t stored_version;
-
-    res = read_stored_version(&stored_version);
-    if (res != TEE_SUCCESS)
-        return res;
-
-    if (incoming_version < stored_version) {
-        *status = 0; /* ROLLBACK DETECTED */
-        return TEE_SUCCESS;
-    }
-
-    if (incoming_version > stored_version) {
-        res = write_stored_version(incoming_version);
-        if (res != TEE_SUCCESS)
-            return res;
-    }
-
-    *status = 1; /* OK */
-    return TEE_SUCCESS;
 }
 
 /* ---- Evidence hashing + signing ---- */
@@ -155,8 +80,8 @@ out:
 
 /* ---- Command: GET_EVIDENCE ---- */
 /* Params:
- *   [0] MEMREF_INPUT  -> nonce (32 bytes) + incoming firmware version (4 bytes)
- *                         + runtime_status (1 byte) + toctou_flag (1 byte)
+ *   [0] MEMREF_INPUT  -> nonce (32) + fw_version (4) + patch_level (4)
+ *                         + runtime_status (1) + toctou_flag (1)
  *   [1] MEMREF_OUTPUT -> struct attestation_evidence
  */
 static TEE_Result cmd_get_evidence(uint32_t param_types, TEE_Param params[4])
@@ -171,15 +96,17 @@ static TEE_Result cmd_get_evidence(uint32_t param_types, TEE_Param params[4])
         return TEE_ERROR_BAD_PARAMETERS;
 
     uint8_t *in = params[0].memref.buffer;
-    /* layout: [nonce:32][fw_version:4][runtime_status:1][toctou_flag:1] */
-    if (params[0].memref.size < NONCE_SIZE + 4 + 1 + 1)
+    /* layout: [nonce:32][fw_version:4][patch_level:4][runtime_status:1][toctou_flag:1] */
+    if (params[0].memref.size < NONCE_SIZE + 4 + 4 + 1 + 1)
         return TEE_ERROR_BAD_PARAMETERS;
 
     uint8_t *nonce = in;
     uint32_t fw_version;
+    uint32_t patch_level;
     memcpy(&fw_version, in + NONCE_SIZE, sizeof(fw_version));
-    uint8_t runtime_status = in[NONCE_SIZE + 4];
-    uint8_t toctou_flag    = in[NONCE_SIZE + 4 + 1];
+    memcpy(&patch_level, in + NONCE_SIZE + 4, sizeof(patch_level));
+    uint8_t runtime_status = in[NONCE_SIZE + 4 + 4];
+    uint8_t toctou_flag    = in[NONCE_SIZE + 4 + 4 + 1];
 
     if (params[1].memref.size < sizeof(struct attestation_evidence))
         return TEE_ERROR_SHORT_BUFFER;
@@ -207,9 +134,25 @@ static TEE_Result cmd_get_evidence(uint32_t param_types, TEE_Param params[4])
      * a correct inference, not an unchecked claim. See report Section X. */
     ev.boot_status = 1;
 
-    TEE_Result res = check_and_update_rollback(fw_version, &ev.rollback_status);
+    uint32_t defense_score = 0;
+    TEE_Result res = rollback_defense_check(fw_version, patch_level,
+                                             &ev.rollback_status,
+                                             &ev.patch_level_status,
+                                             &defense_score);
+    if (res == TEE_ERROR_ACCESS_DENIED) {
+        /* Device is within an adaptive lockout window (seconds remaining
+         * reported in defense_score). No evidence is generated. */
+        return TEE_ERROR_ACCESS_DENIED;
+    }
+    if (res == TEE_ERROR_SECURITY) {
+        /* Version and/or patch-level regression detected and scored.
+         * Hard gate: evidence is never built or signed for this call. */
+        return TEE_ERROR_SECURITY;
+    }
     if (res != TEE_SUCCESS)
         return res;
+
+    ev.security_patch_level = patch_level;
 
     ev.runtime_status = runtime_status; /* simulated input, see report scope note */
     ev.toctou_flag = toctou_flag;       /* simulated input, see report scope note */
@@ -249,14 +192,6 @@ TEE_Result TA_CreateEntryPoint(void)
 void TA_DestroyEntryPoint(void)
 {
 }
-
-
-// TEE_Result TA_OpenSessionEntryPoint(uint32_t param_types __unused,
-//                                      TEE_Param params[4] __unused,
-//                                      void **sess_ctx __unused)
-// {
-//     return TEE_SUCCESS;
-// }
 
 TEE_Result TA_OpenSessionEntryPoint(uint32_t param_types __unused,
                                      TEE_Param params[4] __unused,

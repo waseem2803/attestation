@@ -21,9 +21,11 @@ struct attestation_evidence {
     char     device_id[DEVICE_ID_SIZE];
     uint8_t  firmware_hash[HASH_SIZE];
     uint8_t  boot_status;        /* 1 = VERIFIED, 0 = FAILED */
-    uint8_t  rollback_status;    /* 1 = OK, 0 = ROLLBACK_DETECTED */
+    uint8_t  rollback_status;    /* 1 = OK, 0 = ROLLBACK_DETECTED (version) */
+    uint8_t  patch_level_status; /* 1 = OK, 0 = ROLLBACK_DETECTED (patch level) */
     uint8_t  runtime_status;     /* 1 = OK, 0 = ANOMALY (simulated input) */
     uint8_t  toctou_flag;        /* 0 = consistent, 1 = mismatch (simulated input) */
+    uint32_t security_patch_level; /* reported patch level, for verifier visibility */
     uint8_t  nonce[NONCE_SIZE];
     uint64_t timestamp;
     uint8_t  evidence_hash[HASH_SIZE];

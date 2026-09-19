@@ -3,6 +3,7 @@
  *
  * Usage:
  *   attestation_client --nonce <hex32bytes> --fw-version <uint32>
+ *                       --patch-level <uint32>
  *                       --runtime-status <0|1> --toctou-flag <0|1>
  *                       --out <path>
  *
@@ -45,6 +46,7 @@ int main(int argc, char *argv[])
     const char *nonce_hex = NULL;
     const char *out_path = "/tmp/evidence.json";
     uint32_t fw_version = 1;
+    uint32_t patch_level = 1;
     uint8_t runtime_status = 1; /* default: OK */
     uint8_t toctou_flag = 0;    /* default: consistent */
 
@@ -53,6 +55,8 @@ int main(int argc, char *argv[])
             nonce_hex = argv[++i];
         else if (!strcmp(argv[i], "--fw-version") && i + 1 < argc)
             fw_version = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (!strcmp(argv[i], "--patch-level") && i + 1 < argc)
+            patch_level = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--runtime-status") && i + 1 < argc)
             runtime_status = (uint8_t)strtoul(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--toctou-flag") && i + 1 < argc)
@@ -85,12 +89,13 @@ int main(int argc, char *argv[])
     if (res != TEEC_SUCCESS)
         errx(1, "TEEC_OpenSession failed: 0x%x origin 0x%x", res, err_origin);
 
-    /* Build input buffer: [nonce:32][fw_version:4][runtime:1][toctou:1] */
-    uint8_t in_buf[NONCE_SIZE + 4 + 1 + 1];
+    /* Build input buffer: [nonce:32][fw_version:4][patch_level:4][runtime:1][toctou:1] */
+    uint8_t in_buf[NONCE_SIZE + 4 + 4 + 1 + 1];
     memcpy(in_buf, nonce, NONCE_SIZE);
     memcpy(in_buf + NONCE_SIZE, &fw_version, sizeof(fw_version));
-    in_buf[NONCE_SIZE + 4] = runtime_status;
-    in_buf[NONCE_SIZE + 4 + 1] = toctou_flag;
+    memcpy(in_buf + NONCE_SIZE + 4, &patch_level, sizeof(patch_level));
+    in_buf[NONCE_SIZE + 4 + 4] = runtime_status;
+    in_buf[NONCE_SIZE + 4 + 4 + 1] = toctou_flag;
 
     struct attestation_evidence ev;
     memset(&ev, 0, sizeof(ev));
@@ -107,6 +112,24 @@ int main(int argc, char *argv[])
 
     res = TEEC_InvokeCommand(&sess, TA_ATTESTATION_CMD_GET_EVIDENCE, &op,
                               &err_origin);
+    if (res == 0xffff3000 /* TEE_ERROR_SECURITY */) {
+        fprintf(stderr, "ROLLBACK REJECTED: firmware version %u and/or "
+                         "security patch level %u is lower than the "
+                         "currently trusted state. No evidence was issued.\n",
+                         fw_version, patch_level);
+        TEEC_CloseSession(&sess);
+        TEEC_FinalizeContext(&ctx);
+        return 2;
+    }
+    if (res == 0xffff300f /* TEE_ERROR_ACCESS_DENIED */) {
+        fprintf(stderr, "DEVICE LOCKED OUT: accumulated rollback attack "
+                         "score exceeded threshold. No evidence will be "
+                         "issued until the adaptive lockout window "
+                         "expires.\n");
+        TEEC_CloseSession(&sess);
+        TEEC_FinalizeContext(&ctx);
+        return 3;
+    }
     if (res != TEEC_SUCCESS)
         errx(1, "TEEC_InvokeCommand failed: 0x%x origin 0x%x", res, err_origin);
 
@@ -131,6 +154,8 @@ int main(int argc, char *argv[])
         "\"firmware_hash\":\"%s\","
         "\"boot_status\":%d,"
         "\"rollback_status\":%d,"
+        "\"patch_level_status\":%d,"
+        "\"security_patch_level\":%u,"
         "\"runtime_status\":%d,"
         "\"toctou_flag\":%d,"
         "\"nonce\":\"%s\","
@@ -139,14 +164,16 @@ int main(int argc, char *argv[])
         "\"signature\":\"%s\""
         "}\n",
         ev.device_id, fw_hash_hex, ev.boot_status, ev.rollback_status,
+        ev.patch_level_status, ev.security_patch_level,
         ev.runtime_status, ev.toctou_flag, nonce_out_hex,
         (unsigned long long)ev.timestamp, ev_hash_hex, sig_hex);
 
     fclose(f);
 
     printf("Evidence written to %s\n", out_path);
-    printf("boot=%d rollback=%d runtime=%d toctou=%d\n",
-           ev.boot_status, ev.rollback_status, ev.runtime_status, ev.toctou_flag);
+    printf("boot=%d rollback=%d patch_level=%d(%u) runtime=%d toctou=%d\n",
+           ev.boot_status, ev.rollback_status, ev.patch_level_status,
+           ev.security_patch_level, ev.runtime_status, ev.toctou_flag);
 
     TEEC_CloseSession(&sess);
     TEEC_FinalizeContext(&ctx);
