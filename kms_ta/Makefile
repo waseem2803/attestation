@@ -1,0 +1,7 @@
+CFG_TEE_TA_LOG_LEVEL ?= 4
+
+CPPFLAGS += -DCFG_TEE_TA_LOG_LEVEL=$(CFG_TEE_TA_LOG_LEVEL)
+
+BINARY = 6b7e4c20-2450-11e4-abe2-0002a5d5c51b
+
+-include $(TA_DEV_KIT_DIR)/mk/ta_dev_kit.mk

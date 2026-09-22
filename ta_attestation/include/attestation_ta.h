@@ -11,12 +11,15 @@
 /* Commands */
 #define TA_ATTESTATION_CMD_GET_EVIDENCE     0
 #define TA_ATTESTATION_CMD_CHECK_ROLLBACK   1
+#define TA_ATTESTATION_CMD_GET_PUBLIC_KEY   2
 
 /* Sizes */
 #define HASH_SIZE       32
 #define NONCE_SIZE      32
 #define SIG_SIZE        64
 #define DEVICE_ID_SIZE  32
+#define PUBKEY_ECC_COORD_SIZE 32
+#define PUBKEY_SEC1_SIZE (1 + 2 * PUBKEY_ECC_COORD_SIZE) /* 65 bytes: 0x04 || X || Y */
 
 /*
  * Runtime system state collected in the Normal World

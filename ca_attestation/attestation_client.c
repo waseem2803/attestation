@@ -16,6 +16,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <openssl/evp.h>
+#include <openssl/ec.h>
+#include <openssl/pem.h>
+#include <openssl/obj_mac.h>
+#include <openssl/bio.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +32,66 @@
 #include "attestation_ta.h"
 
 #define RI_COMPONENT_COUNT 2
+
+static int convert_sec1_to_pem(const uint8_t *sec1, size_t sec1_len, char **pem_out)
+{
+    EC_KEY *eckey = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
+    if (!eckey)
+        return -1;
+
+    const uint8_t *p = sec1;
+    if (!o2i_ECPublicKey(&eckey, &p, (long)sec1_len)) {
+        EC_KEY_free(eckey);
+        return -1;
+    }
+
+    EVP_PKEY *pkey = EVP_PKEY_new();
+    if (!pkey) {
+        EC_KEY_free(eckey);
+        return -1;
+    }
+
+    if (!EVP_PKEY_assign_EC_KEY(pkey, eckey)) {
+        EVP_PKEY_free(pkey);
+        EC_KEY_free(eckey);
+        return -1;
+    }
+
+    BIO *bio = BIO_new(BIO_s_mem());
+    if (!bio) {
+        EVP_PKEY_free(pkey);
+        return -1;
+    }
+
+    if (!PEM_write_bio_PUBKEY(bio, pkey)) {
+        BIO_free(bio);
+        EVP_PKEY_free(pkey);
+        return -1;
+    }
+
+    BUF_MEM *bptr = NULL;
+    BIO_get_mem_ptr(bio, &bptr);
+    if (!bptr || !bptr->data) {
+        BIO_free(bio);
+        EVP_PKEY_free(pkey);
+        return -1;
+    }
+
+    *pem_out = malloc(bptr->length + 1);
+    if (!*pem_out) {
+        BIO_free(bio);
+        EVP_PKEY_free(pkey);
+        return -1;
+    }
+
+    memcpy(*pem_out, bptr->data, bptr->length);
+    (*pem_out)[bptr->length] = '\0';
+
+    BIO_free(bio);
+    EVP_PKEY_free(pkey);
+    return 0;
+}
+
 
 static const char *measurement_paths[RI_COMPONENT_COUNT] = {
     "/usr/bin/attestation_client",
@@ -466,6 +530,7 @@ int main(int argc, char *argv[])
 {
     const char *nonce_hex = NULL;
     const char *out_path = "/tmp/evidence.json";
+    const char *pubkey_export_path = NULL;
 
     uint32_t fw_version = 1;
     uint32_t patch_level = 1;
@@ -497,7 +562,59 @@ int main(int argc, char *argv[])
                    i + 1 < argc) {
 
             out_path = argv[++i];
+
+        } else if (!strcmp(argv[i], "--export-pubkey") &&
+                   i + 1 < argc) {
+
+            pubkey_export_path = argv[++i];
         }
+    }
+
+    if (pubkey_export_path) {
+        TEEC_Result res;
+        TEEC_Context ctx;
+        TEEC_Session sess;
+        TEEC_UUID uuid = TA_ATTESTATION_UUID;
+        uint32_t err_origin;
+
+        res = TEEC_InitializeContext(NULL, &ctx);
+        if (res != TEEC_SUCCESS)
+            errx(1, "TEEC_InitializeContext failed: 0x%x", res);
+
+        res = TEEC_OpenSession(&ctx, &sess, &uuid, TEEC_LOGIN_PUBLIC, NULL, NULL, &err_origin);
+        if (res != TEEC_SUCCESS)
+            errx(1, "TEEC_OpenSession failed: 0x%x origin 0x%x", res, err_origin);
+
+        uint8_t sec1_buf[PUBKEY_SEC1_SIZE];
+        TEEC_Operation op;
+        memset(&op, 0, sizeof(op));
+        op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_OUTPUT, TEEC_NONE, TEEC_NONE, TEEC_NONE);
+        op.params[0].tmpref.buffer = sec1_buf;
+        op.params[0].tmpref.size = sizeof(sec1_buf);
+
+        res = TEEC_InvokeCommand(&sess, TA_ATTESTATION_CMD_GET_PUBLIC_KEY, &op, &err_origin);
+        if (res != TEEC_SUCCESS)
+            errx(1, "TEEC_InvokeCommand GET_PUBLIC_KEY failed: 0x%x origin 0x%x", res, err_origin);
+
+        char *pem_str = NULL;
+        if (convert_sec1_to_pem(sec1_buf, op.params[0].tmpref.size, &pem_str) != 0 || !pem_str)
+            errx(1, "Failed to convert SEC1 public key to PEM format");
+
+        if (!strcmp(pubkey_export_path, "-")) {
+            printf("%s", pem_str);
+        } else {
+            FILE *fpub = fopen(pubkey_export_path, "w");
+            if (!fpub)
+                errx(1, "cannot open %s for writing", pubkey_export_path);
+            fputs(pem_str, fpub);
+            fclose(fpub);
+            printf("Public key written to %s\n", pubkey_export_path);
+        }
+
+        free(pem_str);
+        TEEC_CloseSession(&sess);
+        TEEC_FinalizeContext(&ctx);
+        return 0;
     }
 
     uint8_t nonce[NONCE_SIZE];
@@ -518,6 +635,7 @@ int main(int argc, char *argv[])
         /* Development fallback nonce. */
         memset(nonce, 0x42, NONCE_SIZE);
     }
+
 
     /*
      * Collect runtime measurements in the normal world.

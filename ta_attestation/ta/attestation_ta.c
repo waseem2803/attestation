@@ -534,6 +534,63 @@ memcpy(&ev.runtime_processes.processes[1],
     return TEE_SUCCESS;
 }
 
+/* ---- Command: GET_PUBLIC_KEY ---- */
+static TEE_Result cmd_get_public_key(uint32_t param_types,
+                                     TEE_Param params[4])
+{
+    const uint32_t exp_param_types =
+        TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_OUTPUT,
+                        TEE_PARAM_TYPE_NONE,
+                        TEE_PARAM_TYPE_NONE,
+                        TEE_PARAM_TYPE_NONE);
+
+    if (param_types != exp_param_types) {
+        EMSG("GET_PUBLIC_KEY: bad param types: 0x%x", param_types);
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+
+    if (!params[0].memref.buffer ||
+        params[0].memref.size < PUBKEY_SEC1_SIZE) {
+        EMSG("GET_PUBLIC_KEY: buffer too small: %zu expected >= %d",
+             params[0].memref.size, PUBKEY_SEC1_SIZE);
+        params[0].memref.size = PUBKEY_SEC1_SIZE;
+        return TEE_ERROR_SHORT_BUFFER;
+    }
+
+    uint8_t *out = (uint8_t *)params[0].memref.buffer;
+    out[0] = 0x04; /* Uncompressed SEC1 point header */
+
+    size_t x_len = PUBKEY_ECC_COORD_SIZE;
+    size_t y_len = PUBKEY_ECC_COORD_SIZE;
+
+    TEE_Result res = TEE_GetObjectBufferAttribute(
+        attestation_key,
+        TEE_ATTR_ECC_PUBLIC_VALUE_X,
+        out + 1,
+        &x_len);
+
+    if (res != TEE_SUCCESS) {
+        EMSG("GET_PUBLIC_KEY: failed to read X attribute: 0x%x", res);
+        return res;
+    }
+
+    res = TEE_GetObjectBufferAttribute(
+        attestation_key,
+        TEE_ATTR_ECC_PUBLIC_VALUE_Y,
+        out + 1 + PUBKEY_ECC_COORD_SIZE,
+        &y_len);
+
+    if (res != TEE_SUCCESS) {
+        EMSG("GET_PUBLIC_KEY: failed to read Y attribute: 0x%x", res);
+        return res;
+    }
+
+    params[0].memref.size = PUBKEY_SEC1_SIZE;
+    IMSG("ATTESTATION: exported device ECDSA P-256 public key (65 bytes SEC1 format)");
+
+    return TEE_SUCCESS;
+}
+
 /* ---- TA entry points ---- */
 
 TEE_Result TA_CreateEntryPoint(void)
@@ -568,6 +625,8 @@ TEE_Result TA_InvokeCommandEntryPoint(void *sess_ctx __unused,
     switch (cmd_id) {
     case TA_ATTESTATION_CMD_GET_EVIDENCE:
         return cmd_get_evidence(param_types, params);
+    case TA_ATTESTATION_CMD_GET_PUBLIC_KEY:
+        return cmd_get_public_key(param_types, params);
     default:
         return TEE_ERROR_BAD_PARAMETERS;
     }

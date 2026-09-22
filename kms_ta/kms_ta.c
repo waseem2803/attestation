@@ -16,21 +16,37 @@ static TEE_Result generate_key(void)
 {
     TEE_Result res;
     TEE_ObjectHandle object = TEE_HANDLE_NULL;
-    uint32_t object_size;
+    TEE_Attribute curve_attr;
 
     res = TEE_AllocateTransientObject(
         TEE_TYPE_ECDSA_KEYPAIR,
         256,
         &object);
 
-    if (res != TEE_SUCCESS)
+    if (res != TEE_SUCCESS) {
+        EMSG("KMS: TEE_AllocateTransientObject failed: 0x%08x", res);
         return res;
+    }
 
-    res = TEE_GenerateKey(object, 256, NULL, 0);
-    if (res != TEE_SUCCESS)
+    IMSG("KMS: transient ECDSA object allocated");
+
+    TEE_InitValueAttribute(&curve_attr,
+                            TEE_ATTR_ECC_CURVE,
+                            TEE_ECC_CURVE_NIST_P256,
+                            0);
+
+    res = TEE_GenerateKey(
+        object,
+        256,
+        &curve_attr,
+        1);
+
+    if (res != TEE_SUCCESS) {
+        EMSG("KMS: TEE_GenerateKey failed: 0x%08x", res);
         goto out;
+    }
 
-    object_size = 256;
+    IMSG("KMS: ECDSA P-256 key generated");
 
     res = TEE_CreatePersistentObject(
         TEE_STORAGE_PRIVATE,
@@ -41,45 +57,20 @@ static TEE_Result generate_key(void)
         object,
         NULL,
         0,
-        NULL);
+        &key_handle);
 
-    if (res == TEE_ERROR_ACCESS_CONFLICT) {
-        /*
-         * Key already exists. Load it instead of replacing it.
-         */
-        res = TEE_OpenPersistentObject(
-            TEE_STORAGE_PRIVATE,
-            KMS_OBJECT_ID,
-            strlen(KMS_OBJECT_ID),
-            TEE_DATA_FLAG_ACCESS_READ |
-            TEE_DATA_FLAG_ACCESS_WRITE_META,
-            &key_handle);
-
-        TEE_FreeTransientObject(object);
-        return res;
+    if (res != TEE_SUCCESS) {
+        EMSG("KMS: TEE_CreatePersistentObject failed: 0x%08x", res);
+        key_handle = TEE_HANDLE_NULL;
+        goto out;
     }
 
-    if (res != TEE_SUCCESS)
-        goto out;
-
-    /*
-     * Re-open the persistent object so the KMS always works
-     * with the persistent copy.
-     */
-    res = TEE_OpenPersistentObject(
-        TEE_STORAGE_PRIVATE,
-        KMS_OBJECT_ID,
-        strlen(KMS_OBJECT_ID),
-        TEE_DATA_FLAG_ACCESS_READ |
-        TEE_DATA_FLAG_ACCESS_WRITE_META,
-        &key_handle);
+    IMSG("KMS: persistent key created");
 
 out:
     TEE_FreeTransientObject(object);
-    (void)object_size;
     return res;
 }
-
 static TEE_Result load_key(void)
 {
     return TEE_OpenPersistentObject(
@@ -119,8 +110,8 @@ static TEE_Result cmd_get_public_key(uint32_t param_types,
 {
     TEE_Result res;
     uint8_t public_key[KMS_PUBLIC_KEY_SIZE];
-    uint32_t public_key_size = sizeof(public_key);
-
+    size_t x_size = 32;
+    size_t y_size = 32;
     if (param_types !=
         TEE_PARAM_TYPES(
             TEE_PARAM_TYPE_MEMREF_OUTPUT,
@@ -129,32 +120,34 @@ static TEE_Result cmd_get_public_key(uint32_t param_types,
             TEE_PARAM_TYPE_NONE))
         return TEE_ERROR_BAD_PARAMETERS;
 
+    if (!params[0].memref.buffer ||
+        params[0].memref.size < KMS_PUBLIC_KEY_SIZE) {
+        params[0].memref.size = KMS_PUBLIC_KEY_SIZE;
+        return TEE_ERROR_SHORT_BUFFER;
+    }
+
     res = ensure_key();
     if (res != TEE_SUCCESS)
         return res;
 
-    /*
-     * Export the public EC point as:
-     *   0x04 || X(32 bytes) || Y(32 bytes)
-     */
+    memset(public_key, 0, sizeof(public_key));
+
     res = TEE_GetObjectBufferAttribute(
         key_handle,
         TEE_ATTR_ECC_PUBLIC_VALUE_X,
         public_key + 1,
-        &public_key_size);
+        &x_size);
 
     if (res != TEE_SUCCESS)
         return res;
 
-    if (public_key_size != 32)
+    if (x_size != 32)
         return TEE_ERROR_GENERIC;
-
-    uint32_t y_size = 32;
 
     res = TEE_GetObjectBufferAttribute(
         key_handle,
         TEE_ATTR_ECC_PUBLIC_VALUE_Y,
-        public_key + 1 + 32,
+        public_key + 33,
         &y_size);
 
     if (res != TEE_SUCCESS)
@@ -174,13 +167,14 @@ static TEE_Result cmd_get_public_key(uint32_t param_types,
     return TEE_SUCCESS;
 }
 
+
 static TEE_Result cmd_sign(uint32_t param_types,
                            TEE_Param params[4])
 {
     TEE_Result res;
     TEE_OperationHandle operation = TEE_HANDLE_NULL;
     uint8_t signature[KMS_SIGNATURE_SIZE];
-    uint32_t signature_size = sizeof(signature);
+    size_t signature_size = sizeof(signature);
 
     if (param_types !=
         TEE_PARAM_TYPES(
@@ -289,15 +283,29 @@ TEE_Result TA_CreateEntryPoint(void)
 {
     TEE_Result res;
 
+    IMSG("KMS: TA_CreateEntryPoint");
+
     key_handle = TEE_HANDLE_NULL;
 
     res = load_key();
 
-    if (res == TEE_SUCCESS)
-        return TEE_SUCCESS;
+    IMSG("KMS: load_key() -> 0x%08x", res);
 
-    if (res == TEE_ERROR_ITEM_NOT_FOUND)
-        return generate_key();
+    if (res == TEE_SUCCESS) {
+        IMSG("KMS: existing key loaded");
+        return TEE_SUCCESS;
+    }
+
+    if (res != TEE_ERROR_ITEM_NOT_FOUND) {
+        EMSG("KMS: unexpected load error 0x%08x", res);
+        return res;
+    }
+
+    IMSG("KMS: key not found, generating new key");
+
+    res = generate_key();
+
+    IMSG("KMS: generate_key() -> 0x%08x", res);
 
     return res;
 }

@@ -40,6 +40,20 @@ OTA_TA_UUID="9f5c1a10-2450-11e4-abe2-0002a5d5c51b"
 OTA_CLIENT_DIR="$ATTEST/ca_ota"
 OTA_CLIENT_BIN="ota_test_client"
 
+
+# ------------------------------------------------------------
+# Device KMS TA
+# ------------------------------------------------------------
+
+KMS_TA_DIR="$ATTEST/kms_ta"
+KMS_TA_UUID="6b7e4c20-2450-11e4-abe2-0002a5d5c51b"
+
+# ------------------------------------------------------------
+# Device KMS normal-world test client
+# ------------------------------------------------------------
+
+KMS_CLIENT_DIR="$ATTEST/ca_kms"
+KMS_CLIENT_BIN="kms_client"
 # ------------------------------------------------------------
 # Toolchain
 # ------------------------------------------------------------
@@ -80,6 +94,16 @@ OTA_TA_DST="$TA_OVERLAY/$OTA_TA_UUID.ta"
 
 OTA_CLIENT_SRC="$OTA_CLIENT_DIR/$OTA_CLIENT_BIN"
 OTA_CLIENT_DST="$BIN_OVERLAY/$OTA_CLIENT_BIN"
+
+# ------------------------------------------------------------
+# KMS artifacts
+# ------------------------------------------------------------
+
+KMS_TA_SRC="$KMS_TA_DIR/6b7e4c20-2450-11e4-abe2-0002a5d5c51b.ta"
+KMS_TA_DST="$TA_OVERLAY/6b7e4c20-2450-11e4-abe2-0002a5d5c51b.ta"
+
+KMS_CLIENT_SRC="$KMS_CLIENT_DIR/$KMS_CLIENT_BIN"
+KMS_CLIENT_DST="$BIN_OVERLAY/$KMS_CLIENT_BIN"
 
 # ------------------------------------------------------------
 # Colours
@@ -124,6 +148,12 @@ info "Checking directories and toolchains..."
 
 [ -d "$OTA_CLIENT_DIR" ] \
     || error "OTA client directory not found: $OTA_CLIENT_DIR"
+
+[ -d "$KMS_TA_DIR" ] \
+    || error "KMS TA directory not found: $KMS_TA_DIR"
+
+[ -d "$KMS_CLIENT_DIR" ] \
+    || error "KMS client directory not found: $KMS_CLIENT_DIR"
 
 [ -d "$OPTEE" ] \
     || error "OP-TEE directory not found: $OPTEE"
@@ -289,6 +319,56 @@ info "OTA test client build successful:"
 ls -lh "$OTA_CLIENT_SRC"
 
 # ============================================================
+# Build Device KMS Trusted Application
+# ============================================================
+
+echo
+info "=============================================="
+info "Building Device KMS Trusted Application"
+info "=============================================="
+
+cd "$KMS_TA_DIR"
+
+
+make \
+    CROSS_COMPILE="$CROSS_COMPILE" \
+    TA_DEV_KIT_DIR="$TA_DEV_KIT"
+
+[ -f "$KMS_TA_SRC" ] \
+    || error "KMS TA was not generated: $KMS_TA_SRC"
+
+info "Device KMS TA build successful:"
+ls -lh "$KMS_TA_SRC"
+
+# ============================================================
+# Build Device KMS normal-world test client
+# ============================================================
+
+echo
+info "=============================================="
+info "Building Device KMS test client"
+info "=============================================="
+
+cd "$KMS_CLIENT_DIR"
+
+rm -f "$KMS_CLIENT_BIN"
+
+"$CC" \
+    --sysroot="$SYSROOT" \
+    -I"$KMS_TA_DIR/include" \
+    -I"$SYSROOT/usr/include" \
+    -o "$KMS_CLIENT_BIN" \
+    kms_client.c \
+    -L"$SYSROOT/usr/lib" \
+    -lteec
+
+[ -x "$KMS_CLIENT_SRC" ] \
+    || error "KMS client was not generated"
+
+info "Device KMS client build successful:"
+ls -lh "$KMS_CLIENT_SRC"
+
+# ============================================================
 # Install Attestation TA
 # ============================================================
 
@@ -329,6 +409,26 @@ cp "$OTA_CLIENT_SRC" "$OTA_CLIENT_DST"
 chmod 755 "$OTA_CLIENT_DST"
 
 # ============================================================
+# Install Device KMS TA
+# ============================================================
+
+echo
+info "Installing Device KMS TA into QEMU overlay..."
+
+cp "$KMS_TA_SRC" "$KMS_TA_DST"
+
+# ============================================================
+# Install Device KMS test client
+# ============================================================
+
+echo
+info "Installing Device KMS test client into QEMU overlay..."
+
+cp "$KMS_CLIENT_SRC" "$KMS_CLIENT_DST"
+
+chmod 755 "$KMS_CLIENT_DST"
+
+# ============================================================
 # Verify installed files
 # ============================================================
 
@@ -349,6 +449,12 @@ info "=============================================="
 [ -x "$OTA_CLIENT_DST" ] \
     || error "OTA test client installation failed"
 
+[ -f "$KMS_TA_DST" ] \
+    || error "Device KMS TA installation failed"
+
+[ -x "$KMS_CLIENT_DST" ] \
+    || error "Device KMS client installation failed"
+
 echo
 echo "Attestation TA:"
 ls -lh "$TA_DST"
@@ -364,6 +470,14 @@ ls -lh "$OTA_TA_DST"
 echo
 echo "OTA test client:"
 ls -lh "$OTA_CLIENT_DST"
+
+echo
+echo "Device KMS TA:"
+ls -lh "$KMS_TA_DST"
+
+echo
+echo "Device KMS client:"
+ls -lh "$KMS_CLIENT_DST"
 
 # ============================================================
 # Verify SHA256 hashes
@@ -386,6 +500,12 @@ OTA_TA_DST_HASH=$(sha256sum "$OTA_TA_DST" | awk '{print $1}')
 OTA_CLIENT_SRC_HASH=$(sha256sum "$OTA_CLIENT_SRC" | awk '{print $1}')
 OTA_CLIENT_DST_HASH=$(sha256sum "$OTA_CLIENT_DST" | awk '{print $1}')
 
+KMS_TA_SRC_HASH=$(sha256sum "$KMS_TA_SRC" | awk '{print $1}')
+KMS_TA_DST_HASH=$(sha256sum "$KMS_TA_DST" | awk '{print $1}')
+
+KMS_CLIENT_SRC_HASH=$(sha256sum "$KMS_CLIENT_SRC" | awk '{print $1}')
+KMS_CLIENT_DST_HASH=$(sha256sum "$KMS_CLIENT_DST" | awk '{print $1}')
+
 echo
 echo "Attestation TA:"
 echo "  source : $TA_SRC_HASH"
@@ -405,6 +525,16 @@ echo
 echo "OTA test client:"
 echo "  source : $OTA_CLIENT_SRC_HASH"
 echo "  overlay: $OTA_CLIENT_DST_HASH"
+
+echo
+echo "Device KMS TA:"
+echo "  source : $KMS_TA_SRC_HASH"
+echo "  overlay: $KMS_TA_DST_HASH"
+
+echo
+echo "Device KMS client:"
+echo "  source : $KMS_CLIENT_SRC_HASH"
+echo "  overlay: $KMS_CLIENT_DST_HASH"
 
 [ "$TA_SRC_HASH" = "$TA_DST_HASH" ] \
     || error "Attestation TA hash mismatch"
@@ -521,3 +651,15 @@ echo
 echo "  ota_test_client 2 2"
 echo "  ota_test_client 1 1"
 echo
+
+echo
+echo "  Device KMS:"
+echo "    $KMS_TA_DST"
+echo
+echo "  KMS:"
+echo "    $KMS_CLIENT_DST"
+
+echo
+echo "KMS test command inside QEMU:"
+echo
+echo "  kms_client"
