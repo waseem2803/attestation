@@ -54,10 +54,15 @@
  *   (other TEE_Result)        -> secure storage I/O failure; propagate
  *                                 to the caller as-is.
  */
-TEE_Result rollback_defense_check(uint32_t incoming_version,
-                                   uint32_t incoming_patch_level,
-                                   uint8_t *version_status,
-                                   uint8_t *patch_status,
-                                   uint32_t *score_out);
+TEE_Result rollback_defense_check(
+    uint32_t incoming_version,
+    uint32_t incoming_patch_level,
+    uint8_t *version_status,
+    uint8_t *patch_status,
+    uint32_t *score_out);
 
+TEE_Result rollback_defense_commit(
+    uint32_t committed_version,
+    uint32_t committed_patch_level);
+        
 #endif /* ROLLBACK_DEFENSE_H */

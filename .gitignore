@@ -1,0 +1,19 @@
+# Build outputs
+*.o
+*.d
+*.cmd
+*.elf
+*.map
+*.dmp
+*.ta
+
+# Generated client binaries
+ca_attestation/attestation_client
+
+# Generated TA/client deployment artifacts
+rootfs-overlay/lib/optee_armtz/*.ta
+rootfs-overlay/usr/bin/attestation_client
+
+# Local build directories
+build/
+out/
