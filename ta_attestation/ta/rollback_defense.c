@@ -483,3 +483,16 @@ TEE_Result rollback_defense_commit(uint32_t committed_version,
 
     return TEE_SUCCESS;
 }
+
+uint32_t rollback_defense_is_locked_out(void)
+{
+    struct defense_state st;
+    TEE_Result res = read_defense_state(&st);
+    if (res != TEE_SUCCESS)
+        return 0;
+
+    if (st.lockout_until != 0 && now_seconds() < st.lockout_until)
+        return 1;
+
+    return 0;
+}

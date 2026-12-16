@@ -7,7 +7,10 @@ CFLAGS += -I$(SYSROOT)/usr/include
 CFLAGS += -Wall -Wextra
 
 LDFLAGS += --sysroot=$(SYSROOT)
+LDFLAGS += -L$(SYSROOT)/usr/lib
+
 LDLIBS += -lteec
+LDLIBS += -lcrypto
 
 TARGET = ota_test_client
 

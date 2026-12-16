@@ -23,6 +23,8 @@ OPTEE="$BASE/optee"
 
 TA_DIR="$ATTEST/ta_attestation"
 CLIENT_DIR="$ATTEST/ca_attestation"
+AGENT_DIR="$ATTEST/ca_agent"
+AGENT_BIN="attestation_agent"
 
 TA_UUID="8aaaf200-2450-11e4-abe2-0002a5d5c51b"
 
@@ -54,6 +56,14 @@ KMS_TA_UUID="6b7e4c20-2450-11e4-abe2-0002a5d5c51b"
 
 KMS_CLIENT_DIR="$ATTEST/ca_kms"
 KMS_CLIENT_BIN="kms_client"
+
+# ------------------------------------------------------------
+# Security Validation Test Engine
+# ------------------------------------------------------------
+
+SEC_TEST_DIR="$ATTEST/ca_security_tests"
+SEC_TEST_BIN="qemu_security_test"
+
 # ------------------------------------------------------------
 # Toolchain
 # ------------------------------------------------------------
@@ -85,6 +95,9 @@ TA_DST="$TA_OVERLAY/$TA_UUID.ta"
 CLIENT_SRC="$CLIENT_DIR/attestation_client"
 CLIENT_DST="$BIN_OVERLAY/attestation_client"
 
+AGENT_SRC="$AGENT_DIR/$AGENT_BIN"
+AGENT_DST="$BIN_OVERLAY/$AGENT_BIN"
+
 # ------------------------------------------------------------
 # OTA artifacts
 # ------------------------------------------------------------
@@ -104,6 +117,15 @@ KMS_TA_DST="$TA_OVERLAY/6b7e4c20-2450-11e4-abe2-0002a5d5c51b.ta"
 
 KMS_CLIENT_SRC="$KMS_CLIENT_DIR/$KMS_CLIENT_BIN"
 KMS_CLIENT_DST="$BIN_OVERLAY/$KMS_CLIENT_BIN"
+
+# ------------------------------------------------------------
+# Security Validation artifacts
+# ------------------------------------------------------------
+
+SEC_TEST_SRC="$SEC_TEST_DIR/$SEC_TEST_BIN"
+SEC_TEST_DST="$BIN_OVERLAY/$SEC_TEST_BIN"
+SEC_SCRIPT_SRC="$SEC_TEST_DIR/run_security_tests.sh"
+SEC_SCRIPT_DST="$BIN_OVERLAY/run_security_tests.sh"
 
 # ------------------------------------------------------------
 # Colours
@@ -143,6 +165,9 @@ info "Checking directories and toolchains..."
 [ -d "$CLIENT_DIR" ] \
     || error "Attestation client directory not found: $CLIENT_DIR"
 
+[ -d "$AGENT_DIR" ] \
+    || error "Attestation agent directory not found: $AGENT_DIR"
+
 [ -d "$OTA_TA_DIR" ] \
     || error "OTA Security TA directory not found: $OTA_TA_DIR"
 
@@ -154,6 +179,9 @@ info "Checking directories and toolchains..."
 
 [ -d "$KMS_CLIENT_DIR" ] \
     || error "KMS client directory not found: $KMS_CLIENT_DIR"
+
+[ -d "$SEC_TEST_DIR" ] \
+    || error "Security test directory not found: $SEC_TEST_DIR"
 
 [ -d "$OPTEE" ] \
     || error "OP-TEE directory not found: $OPTEE"
@@ -246,6 +274,40 @@ else
 fi
 
 # ============================================================
+# Build normal-world Continuous Attestation Agent
+# ============================================================
+
+echo
+info "=============================================="
+info "Building Continuous Attestation Agent"
+info "=============================================="
+
+cd "$AGENT_DIR"
+
+rm -f "$AGENT_BIN"
+
+"$CC" \
+    --sysroot="$SYSROOT" \
+    -I"$TA_DIR/include" \
+    -I"$OPTEE/optee_client/libteec/include" \
+    -I"$SYSROOT/usr/include" \
+    -o "$AGENT_BIN" \
+    attestation_agent.c \
+    -L"$SYSROOT/usr/lib" \
+    -L"$OPTEE/optee_client/out/libteec" \
+    -lcurl \
+    -lssl \
+    -lcrypto \
+    -lteec
+
+[ -x "$AGENT_SRC" ] \
+    || error "Attestation agent was not generated"
+
+info "Attestation agent build successful:"
+ls -lh "$AGENT_SRC"
+
+
+# ============================================================
 # Build OTA Security Trusted Application
 # ============================================================
 
@@ -279,13 +341,13 @@ else
     error "Rollback commit path not found in OTA Security TA"
 fi
 
-if strings "$OTA_TA_SRC" | grep -q "OTA: boot confirmed"; then
+if grep -q "cmd_confirm_boot" "$OTA_TA_SRC"; then
     info "CONFIRM_BOOT path found"
 else
     error "CONFIRM_BOOT path not found in OTA Security TA"
 fi
 
-if strings "$OTA_TA_SRC" | grep -q "OTA: failed to commit trusted state"; then
+if grep -q "OTA: failed to commit trusted state" "$OTA_TA_SRC"; then
     info "Trusted-state commit error path found"
 else
     warn "Trusted-state commit error message not found"
@@ -310,8 +372,9 @@ rm -f "$OTA_CLIENT_BIN"
     -o "$OTA_CLIENT_BIN" \
     ota_test_client.c \
     -L"$SYSROOT/usr/lib" \
-    -lteec
-
+    -lteec \
+    -lcrypto
+    
 [ -x "$OTA_CLIENT_SRC" ] \
     || error "OTA test client was not generated"
 
@@ -369,6 +432,23 @@ info "Device KMS client build successful:"
 ls -lh "$KMS_CLIENT_SRC"
 
 # ============================================================
+# Build Security Validation Test Suite
+# ============================================================
+
+echo
+info "=============================================="
+info "Building Security Validation Test Engine"
+info "=============================================="
+
+make -C "$SEC_TEST_DIR" arm64
+
+[ -x "$SEC_TEST_SRC" ] \
+    || error "Security test engine was not generated: $SEC_TEST_SRC"
+
+info "Security test engine build successful:"
+ls -lh "$SEC_TEST_SRC"
+
+# ============================================================
 # Install Attestation TA
 # ============================================================
 
@@ -387,6 +467,17 @@ info "Installing Attestation client into QEMU overlay..."
 cp "$CLIENT_SRC" "$CLIENT_DST"
 
 chmod 755 "$CLIENT_DST"
+
+# ============================================================
+# Install Continuous Attestation Agent
+# ============================================================
+
+echo
+info "Installing Continuous Attestation agent into QEMU overlay..."
+
+cp "$AGENT_SRC" "$AGENT_DST"
+
+chmod 755 "$AGENT_DST"
 
 # ============================================================
 # Install OTA Security TA
@@ -429,6 +520,19 @@ cp "$KMS_CLIENT_SRC" "$KMS_CLIENT_DST"
 chmod 755 "$KMS_CLIENT_DST"
 
 # ============================================================
+# Install Security Validation Test Suite
+# ============================================================
+
+echo
+info "Installing Security Validation Test Suite into QEMU overlay..."
+
+cp "$SEC_TEST_SRC" "$SEC_TEST_DST"
+chmod 755 "$SEC_TEST_DST"
+
+cp "$SEC_SCRIPT_SRC" "$SEC_SCRIPT_DST"
+chmod 755 "$SEC_SCRIPT_DST"
+
+# ============================================================
 # Verify installed files
 # ============================================================
 
@@ -443,6 +547,9 @@ info "=============================================="
 [ -x "$CLIENT_DST" ] \
     || error "Attestation client installation failed"
 
+[ -x "$AGENT_DST" ] \
+    || error "Attestation agent installation failed"
+
 [ -f "$OTA_TA_DST" ] \
     || error "OTA Security TA installation failed"
 
@@ -455,6 +562,12 @@ info "=============================================="
 [ -x "$KMS_CLIENT_DST" ] \
     || error "Device KMS client installation failed"
 
+[ -x "$SEC_TEST_DST" ] \
+    || error "Security test engine installation failed"
+
+[ -x "$SEC_SCRIPT_DST" ] \
+    || error "Security test runner script installation failed"
+
 echo
 echo "Attestation TA:"
 ls -lh "$TA_DST"
@@ -462,6 +575,10 @@ ls -lh "$TA_DST"
 echo
 echo "Attestation client:"
 ls -lh "$CLIENT_DST"
+
+echo
+echo "Attestation agent:"
+ls -lh "$AGENT_DST"
 
 echo
 echo "OTA Security TA:"
@@ -479,6 +596,14 @@ echo
 echo "Device KMS client:"
 ls -lh "$KMS_CLIENT_DST"
 
+echo
+echo "Security test engine:"
+ls -lh "$SEC_TEST_DST"
+
+echo
+echo "Security test runner script:"
+ls -lh "$SEC_SCRIPT_DST"
+
 # ============================================================
 # Verify SHA256 hashes
 # ============================================================
@@ -494,6 +619,9 @@ TA_DST_HASH=$(sha256sum "$TA_DST" | awk '{print $1}')
 CLIENT_SRC_HASH=$(sha256sum "$CLIENT_SRC" | awk '{print $1}')
 CLIENT_DST_HASH=$(sha256sum "$CLIENT_DST" | awk '{print $1}')
 
+AGENT_SRC_HASH=$(sha256sum "$AGENT_SRC" | awk '{print $1}')
+AGENT_DST_HASH=$(sha256sum "$AGENT_DST" | awk '{print $1}')
+
 OTA_TA_SRC_HASH=$(sha256sum "$OTA_TA_SRC" | awk '{print $1}')
 OTA_TA_DST_HASH=$(sha256sum "$OTA_TA_DST" | awk '{print $1}')
 
@@ -506,6 +634,12 @@ KMS_TA_DST_HASH=$(sha256sum "$KMS_TA_DST" | awk '{print $1}')
 KMS_CLIENT_SRC_HASH=$(sha256sum "$KMS_CLIENT_SRC" | awk '{print $1}')
 KMS_CLIENT_DST_HASH=$(sha256sum "$KMS_CLIENT_DST" | awk '{print $1}')
 
+SEC_TEST_SRC_HASH=$(sha256sum "$SEC_TEST_SRC" | awk '{print $1}')
+SEC_TEST_DST_HASH=$(sha256sum "$SEC_TEST_DST" | awk '{print $1}')
+
+SEC_SCRIPT_SRC_HASH=$(sha256sum "$SEC_SCRIPT_SRC" | awk '{print $1}')
+SEC_SCRIPT_DST_HASH=$(sha256sum "$SEC_SCRIPT_DST" | awk '{print $1}')
+
 echo
 echo "Attestation TA:"
 echo "  source : $TA_SRC_HASH"
@@ -515,6 +649,11 @@ echo
 echo "Attestation client:"
 echo "  source : $CLIENT_SRC_HASH"
 echo "  overlay: $CLIENT_DST_HASH"
+
+echo
+echo "Attestation agent:"
+echo "  source : $AGENT_SRC_HASH"
+echo "  overlay: $AGENT_DST_HASH"
 
 echo
 echo "OTA Security TA:"
@@ -536,17 +675,42 @@ echo "Device KMS client:"
 echo "  source : $KMS_CLIENT_SRC_HASH"
 echo "  overlay: $KMS_CLIENT_DST_HASH"
 
+echo
+echo "Security test engine:"
+echo "  source : $SEC_TEST_SRC_HASH"
+echo "  overlay: $SEC_TEST_DST_HASH"
+
+echo
+echo "Security test runner script:"
+echo "  source : $SEC_SCRIPT_SRC_HASH"
+echo "  overlay: $SEC_SCRIPT_DST_HASH"
+
 [ "$TA_SRC_HASH" = "$TA_DST_HASH" ] \
     || error "Attestation TA hash mismatch"
 
 [ "$CLIENT_SRC_HASH" = "$CLIENT_DST_HASH" ] \
     || error "Attestation client hash mismatch"
 
+[ "$AGENT_SRC_HASH" = "$AGENT_DST_HASH" ] \
+    || error "Attestation agent hash mismatch"
+
 [ "$OTA_TA_SRC_HASH" = "$OTA_TA_DST_HASH" ] \
     || error "OTA Security TA hash mismatch"
 
 [ "$OTA_CLIENT_SRC_HASH" = "$OTA_CLIENT_DST_HASH" ] \
     || error "OTA test client hash mismatch"
+
+[ "$KMS_TA_SRC_HASH" = "$KMS_TA_DST_HASH" ] \
+    || error "Device KMS TA hash mismatch"
+
+[ "$KMS_CLIENT_SRC_HASH" = "$KMS_CLIENT_DST_HASH" ] \
+    || error "Device KMS client hash mismatch"
+
+[ "$SEC_TEST_SRC_HASH" = "$SEC_TEST_DST_HASH" ] \
+    || error "Security test engine hash mismatch"
+
+[ "$SEC_SCRIPT_SRC_HASH" = "$SEC_SCRIPT_DST_HASH" ] \
+    || error "Security test runner script hash mismatch"
 
 info "All artifact hashes verified"
 
@@ -632,8 +796,11 @@ echo "    $OTA_TA_DST"
 
 echo
 echo "Installed normal-world clients:"
-echo "  Attestation:"
+echo "  Attestation client:"
 echo "    $CLIENT_DST"
+echo
+echo "  Attestation agent:"
+echo "    $AGENT_DST"
 echo
 echo "  OTA:"
 echo "    $OTA_CLIENT_DST"
@@ -663,3 +830,9 @@ echo
 echo "KMS test command inside QEMU:"
 echo
 echo "  kms_client"
+echo
+echo "Security validation commands inside QEMU (Test Cases T-01 to T-12):"
+echo
+echo "  run_security_tests.sh"
+echo "  run_security_tests.sh T-01"
+echo "  qemu_security_test"

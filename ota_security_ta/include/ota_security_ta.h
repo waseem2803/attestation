@@ -28,6 +28,7 @@ struct ota_update_result {
     uint32_t rollback_detected;
     uint32_t signature_valid;
     uint32_t hash_valid;
+    uint32_t toctou_detected;
     uint32_t trusted_version;
     uint32_t trusted_patch_level;
 };

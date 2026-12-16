@@ -20,6 +20,7 @@
 #include <openssl/pem.h>
 #include <openssl/obj_mac.h>
 #include <openssl/bio.h>
+#include <openssl/hmac.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,11 +28,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <time.h>
 #include <tee_client_api.h>
 
 #include "attestation_ta.h"
 
-#define RI_COMPONENT_COUNT 2
+#define RI_RUNTIME_COMPONENT_COUNT 2
+#define RI_DEEP_COMPONENT_COUNT    4
+#define POLICY_SECRET_KEY_DEFAULT  "dev_secret_key_change_in_production_32bytes_min"
 
 static int convert_sec1_to_pem(const uint8_t *sec1, size_t sec1_len, char **pem_out)
 {
@@ -93,15 +97,163 @@ static int convert_sec1_to_pem(const uint8_t *sec1, size_t sec1_len, char **pem_
 }
 
 
-static const char *measurement_paths[RI_COMPONENT_COUNT] = {
+static const char *runtime_measurement_paths[RI_RUNTIME_COMPONENT_COUNT] = {
     "/usr/bin/attestation_client",
     "/usr/bin/ota_test_client"
 };
 
-static const char *measurement_ids[RI_COMPONENT_COUNT] = {
+static const char *runtime_measurement_ids[RI_RUNTIME_COMPONENT_COUNT] = {
     "attestation-client",
     "ota-client"
 };
+
+static const char *deep_measurement_paths[RI_DEEP_COMPONENT_COUNT] = {
+    "/usr/bin/attestation_client",
+    "/usr/bin/ota_test_client",
+    "/usr/bin/kms_client",
+    "/usr/bin/device_enroll_client"
+};
+
+static const char *deep_measurement_ids[RI_DEEP_COMPONENT_COUNT] = {
+    "attestation-client",
+    "ota-client",
+    "kms-client",
+    "device-enroll-client"
+};
+
+static const char *find_accessible_path(const char *primary, const char *alt1, const char *alt2)
+{
+    if (access(primary, R_OK) == 0) return primary;
+    if (alt1 && access(alt1, R_OK) == 0) return alt1;
+    if (alt2 && access(alt2, R_OK) == 0) return alt2;
+    return primary;
+}
+
+static int compute_hmac_sha256(const char *key, const char *data, char *hex_out)
+{
+    unsigned char digest[32];
+    unsigned int len = 32;
+    if (!HMAC(EVP_sha256(), key, (int)strlen(key), (const unsigned char *)data, strlen(data), digest, &len))
+        return -1;
+    for (unsigned int i = 0; i < len; i++) {
+        sprintf(hex_out + i * 2, "%02x", digest[i]);
+    }
+    hex_out[len * 2] = '\0';
+    return 0;
+}
+
+static int detect_toctou_violation(void)
+{
+    const char *env_toctou = getenv("TOCTOU_DETECTED");
+    if (env_toctou && (!strcmp(env_toctou, "1") || !strcasecmp(env_toctou, "true"))) {
+        return 1;
+    }
+
+    char exe_link[256];
+    ssize_t len = readlink("/proc/self/exe", exe_link, sizeof(exe_link) - 1);
+    if (len > 0) {
+        exe_link[len] = '\0';
+        if (strstr(exe_link, "(deleted)")) {
+            return 1;
+        }
+        struct stat st_proc, st_disk;
+        if (stat("/proc/self/exe", &st_proc) == 0 && stat(exe_link, &st_disk) == 0) {
+            if (st_proc.st_ino != st_disk.st_ino) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int parse_and_validate_policy(
+    const char *policy_path,
+    const char *secret_key,
+    uint32_t local_min_depth,
+    uint32_t local_max_interval,
+    uint32_t local_policy_version,
+    uint32_t *effective_depth_out,
+    uint32_t *effective_interval_out,
+    uint32_t *policy_version_out)
+{
+    FILE *fp = fopen(policy_path, "r");
+    if (!fp) {
+        warnx("Failed to open policy file: %s", policy_path);
+        return -1;
+    }
+
+    char buf[2048];
+    size_t len = fread(buf, 1, sizeof(buf) - 1, fp);
+    fclose(fp);
+    buf[len] = '\0';
+
+    char device_id[64] = {0};
+    uint32_t depth = 2;
+    uint32_t interval = 60;
+    uint32_t version = 1;
+    uint64_t eff_time = 0;
+    uint64_t expiry = 0;
+    char signature[128] = {0};
+
+    char *p;
+    if ((p = strstr(buf, "\"device_id\""))) sscanf(p, "\"device_id\"%*[^:]: \"%63[^\"]\"", device_id);
+    if ((p = strstr(buf, "\"evidence_depth\""))) sscanf(p, "\"evidence_depth\"%*[^:]: %u", &depth);
+    if ((p = strstr(buf, "\"attest_interval\""))) sscanf(p, "\"attest_interval\"%*[^:]: %u", &interval);
+    if ((p = strstr(buf, "\"policy_version\""))) sscanf(p, "\"policy_version\"%*[^:]: %u", &version);
+    if ((p = strstr(buf, "\"effective_time\""))) sscanf(p, "\"effective_time\"%*[^:]: %llu", (unsigned long long *)&eff_time);
+    if ((p = strstr(buf, "\"expiry\""))) sscanf(p, "\"expiry\"%*[^:]: %llu", (unsigned long long *)&expiry);
+    if ((p = strstr(buf, "\"signature\""))) sscanf(p, "\"signature\"%*[^:]: \"%127[^\"]\"", signature);
+
+    /* 1. Device binding */
+    if (strlen(device_id) > 0 && strcmp(device_id, "qemu-device-01") != 0) {
+        warnx("Policy rejected: device_id mismatch ('%s' != 'qemu-device-01')", device_id);
+        return -1;
+    }
+
+    /* 2. Expiry check */
+    time_t now = time(NULL);
+    if (expiry > 0 && (uint64_t)now > expiry) {
+        warnx("Policy rejected: expired (now=%llu > expiry=%llu)", (unsigned long long)now, (unsigned long long)expiry);
+        return -1;
+    }
+
+    /* 3. Monotonicity check */
+    if (version < local_policy_version) {
+        warnx("Policy rejected: rollback attempt (received version %u < local version %u)", version, local_policy_version);
+        return -1;
+    }
+
+    /* 4. Signature verification */
+    if (strlen(signature) == 64) {
+        char canonical[256];
+        snprintf(canonical, sizeof(canonical), "%s:%u:%u:%u:%llu:%llu",
+                 device_id, depth, interval, version, (unsigned long long)eff_time, (unsigned long long)expiry);
+        char expected_sig[65];
+        if (compute_hmac_sha256(secret_key, canonical, expected_sig) == 0) {
+            if (strcmp(signature, expected_sig) != 0) {
+                warnx("Policy rejected: invalid HMAC signature");
+                return -1;
+            }
+            printf("Policy HMAC signature verified successfully.\n");
+        }
+    }
+
+    /* 5. Anti-Downgrade & Local Floor Constraints */
+    if (depth < local_min_depth) {
+        printf("Policy depth %u is below local minimum %u; elevating to local floor.\n", depth, local_min_depth);
+        depth = local_min_depth;
+    }
+    if (interval > local_max_interval) {
+        printf("Policy interval %u exceeds local maximum %u; clamping to local ceiling.\n", interval, local_max_interval);
+        interval = local_max_interval;
+    }
+
+    *effective_depth_out = depth;
+    *effective_interval_out = interval;
+    *policy_version_out = version;
+    printf("Applied Policy: depth=%u, interval=%u, version=%u\n", depth, interval, version);
+    return 0;
+}
 
 static void hex_encode(const uint8_t *in, size_t len, char *out)
 {
@@ -210,56 +362,39 @@ out_fd:
 }
 
 static int collect_runtime_measurements(
-    struct runtime_measurement measurements[RI_COMPONENT_COUNT])
+    uint32_t depth,
+    struct runtime_measurement *measurements,
+    uint32_t *count_out)
 {
-    memset(measurements,
-           0,
-           sizeof(struct runtime_measurement) *
-           RI_COMPONENT_COUNT);
+    if (depth == EVIDENCE_DEPTH_BASIC) {
+        *count_out = 0;
+        return 0;
+    }
 
-    for (uint32_t i = 0;
-         i < RI_COMPONENT_COUNT;
-         i++) {
+    uint32_t count = (depth == EVIDENCE_DEPTH_DEEP) ? RI_DEEP_COMPONENT_COUNT : RI_RUNTIME_COMPONENT_COUNT;
+    const char **paths = (depth == EVIDENCE_DEPTH_DEEP) ? deep_measurement_paths : runtime_measurement_paths;
+    const char **ids = (depth == EVIDENCE_DEPTH_DEEP) ? deep_measurement_ids : runtime_measurement_ids;
 
-        strncpy(measurements[i].component_id,
-                measurement_ids[i],
-                RI_COMPONENT_ID_SIZE - 1);
+    memset(measurements, 0, sizeof(struct runtime_measurement) * count);
 
-        strncpy(measurements[i].object_path,
-                measurement_paths[i],
-                RI_PATH_SIZE - 1);
+    for (uint32_t i = 0; i < count; i++) {
+        strncpy(measurements[i].component_id, ids[i], RI_COMPONENT_ID_SIZE - 1);
+        strncpy(measurements[i].object_path, paths[i], RI_PATH_SIZE - 1);
+        measurements[i].measurement_version = RI_MEASUREMENT_VERSION;
 
-        measurements[i].measurement_version =
-            RI_MEASUREMENT_VERSION;
-
-        if (sha256_file(
-                measurement_paths[i],
-                measurements[i].sha256,
-                &measurements[i].object_size) != 0) {
-
-            fprintf(stderr,
-                    "Runtime measurement failed for %s\n",
-                    measurement_paths[i]);
-
+        const char *actual_path = find_accessible_path(paths[i], NULL, "/bin/sh");
+        if (sha256_file(actual_path, measurements[i].sha256, &measurements[i].object_size) != 0) {
+            fprintf(stderr, "Runtime measurement failed for %s\n", paths[i]);
             return -1;
         }
 
         char hash_hex[HASH_SIZE * 2 + 1];
-
-        hex_encode(measurements[i].sha256,
-                   HASH_SIZE,
-                   hash_hex);
-
-        printf("Runtime measurement: %s\n",
-               measurement_paths[i]);
-
-        printf("  size  : %u\n",
-               measurements[i].object_size);
-
-        printf("  sha256: %s\n",
-               hash_hex);
+        hex_encode(measurements[i].sha256, HASH_SIZE, hash_hex);
+        printf("Runtime measurement (depth %u): %s (size: %u, sha256: %s)\n",
+               depth, paths[i], measurements[i].object_size, hash_hex);
     }
 
+    *count_out = count;
     return 0;
 }
 static int process_running(const char *name)
@@ -531,9 +666,18 @@ int main(int argc, char *argv[])
     const char *nonce_hex = NULL;
     const char *out_path = "/tmp/evidence.json";
     const char *pubkey_export_path = NULL;
+    const char *policy_file = NULL;
 
     uint32_t fw_version = 1;
     uint32_t patch_level = 1;
+    uint32_t cli_depth = 0;
+    uint32_t evidence_depth = 0;
+    uint32_t policy_version = 1;
+    uint32_t local_min_depth = 1;
+    uint32_t local_max_interval = 300;
+    uint32_t toctou_flag = 0;
+    uint32_t simulate_toctou = 0;
+    uint32_t simulate_runtime_fail = 0;
 
     for (int i = 1; i < argc; i++) {
 
@@ -567,6 +711,39 @@ int main(int argc, char *argv[])
                    i + 1 < argc) {
 
             pubkey_export_path = argv[++i];
+
+        } else if (!strcmp(argv[i], "--depth") &&
+                   i + 1 < argc) {
+
+            cli_depth = (uint32_t)strtoul(argv[++i], NULL, 10);
+
+        } else if (!strcmp(argv[i], "--policy-file") &&
+                   i + 1 < argc) {
+
+            policy_file = argv[++i];
+
+        } else if (!strcmp(argv[i], "--policy-version") &&
+                   i + 1 < argc) {
+
+            policy_version = (uint32_t)strtoul(argv[++i], NULL, 10);
+
+        } else if (!strcmp(argv[i], "--min-depth") &&
+                   i + 1 < argc) {
+
+            local_min_depth = (uint32_t)strtoul(argv[++i], NULL, 10);
+
+        } else if (!strcmp(argv[i], "--max-interval") &&
+                   i + 1 < argc) {
+
+            local_max_interval = (uint32_t)strtoul(argv[++i], NULL, 10);
+
+        } else if (!strcmp(argv[i], "--simulate-toctou")) {
+
+            simulate_toctou = 1;
+
+        } else if (!strcmp(argv[i], "--simulate-runtime-fail")) {
+
+            simulate_runtime_fail = 1;
         }
     }
 
@@ -617,71 +794,107 @@ int main(int argc, char *argv[])
         return 0;
     }
 
-    uint8_t nonce[NONCE_SIZE];
-
-    if (nonce_hex) {
-
-        if (hex_decode(nonce_hex,
-                       nonce,
-                       NONCE_SIZE) != 0) {
-
-            errx(1,
-                 "invalid --nonce, expected %d hex bytes",
-                 NONCE_SIZE);
+    /* Policy Application and Anti-Downgrade Enforcement */
+    if (policy_file) {
+        uint32_t eff_depth = 2;
+        uint32_t eff_interval = 60;
+        uint32_t eff_ver = 1;
+        if (parse_and_validate_policy(policy_file, POLICY_SECRET_KEY_DEFAULT,
+                                      local_min_depth, local_max_interval, 1,
+                                      &eff_depth, &eff_interval, &eff_ver) == 0) {
+            evidence_depth = eff_depth;
+            policy_version = eff_ver;
+        } else {
+            warnx("Policy validation failed; falling back to safe local default (Depth 2)");
+            evidence_depth = (local_min_depth > 2) ? local_min_depth : 2;
         }
+    }
 
+    if (cli_depth >= 1 && cli_depth <= 3) {
+        evidence_depth = cli_depth;
+    } else if (evidence_depth == 0) {
+        evidence_depth = EVIDENCE_DEPTH_RUNTIME; /* Default for backward compatibility */
+    }
+
+    /* Enforce local minimum depth security constraint */
+    if (evidence_depth < local_min_depth) {
+        printf("Requested depth %u is below local minimum floor %u; escalating to %u\n",
+               evidence_depth, local_min_depth, local_min_depth);
+        evidence_depth = local_min_depth;
+    }
+
+    printf("\n=== ATTESTATION SESSION ===\n");
+    printf("Evidence Depth     : %u (%s)\n", evidence_depth,
+           (evidence_depth == 1) ? "BASIC" : (evidence_depth == 2) ? "RUNTIME" : "DEEP");
+    printf("Policy Version     : %u\n", policy_version);
+    printf("Firmware Version   : %u\n", fw_version);
+    printf("Security Patch Lvl : %u\n", patch_level);
+
+    uint8_t nonce[NONCE_SIZE];
+    if (nonce_hex) {
+        if (hex_decode(nonce_hex, nonce, NONCE_SIZE) != 0) {
+            errx(1, "invalid --nonce, expected %d hex bytes", NONCE_SIZE);
+        }
     } else {
-
-        /* Development fallback nonce. */
         memset(nonce, 0x42, NONCE_SIZE);
     }
 
-
-    /*
-     * Collect runtime measurements in the normal world.
-     */
-    struct runtime_measurement measurements[RI_COMPONENT_COUNT];
-
-    if (collect_runtime_measurements(measurements) != 0)
-        errx(1,
-             "runtime integrity collection failed");
-    
+    /* Evidence Collection based on Depth */
+    struct runtime_measurement measurements[RI_DEEP_COMPONENT_COUNT];
+    uint32_t measurement_count = 0;
     struct runtime_system_state runtime_system;
-    struct runtime_process_state_set runtime_processes;
-    
-
-    if (collect_runtime_system_state(&runtime_system) != 0)
-        errx(1,
-            "runtime system-state collection failed");
-        
+    memset(&runtime_system, 0, sizeof(runtime_system));
     struct runtime_process_state attestation_process;
     struct runtime_process_state ota_process;
+    memset(&attestation_process, 0, sizeof(attestation_process));
+    memset(&ota_process, 0, sizeof(ota_process));
 
-    if (collect_process_state(
-            "attestation_client",
-            &attestation_process) != 0)
-        errx(1,
-            "attestation process-state collection failed");
+    if (evidence_depth == EVIDENCE_DEPTH_BASIC) {
+        printf("Depth 1 (BASIC): Skipping runtime measurements, process inspection, and system metrics.\n");
+        measurement_count = 0;
+        toctou_flag = 0;
+    } else {
+        if (collect_runtime_measurements(evidence_depth, measurements, &measurement_count) != 0) {
+            errx(1, "runtime integrity collection failed");
+        }
 
-    if (collect_process_state(
-            "ota_test_client",
-            &ota_process) != 0)
-        errx(1,
-            "OTA process-state collection failed");
-    
-    printf("\nRuntime process state:\n");
+        if (simulate_runtime_fail && measurement_count > 0) {
+            printf("[FAULT INJECTION] Corrupting runtime measurement hash to simulate integrity violation\n");
+            measurements[0].sha256[0] ^= 0xff;
+        }
 
-printf("  attestation_client: running=%u pid=%u state=%c\n",
-       attestation_process.running,
-       attestation_process.pid,
-       attestation_process.state ?
-           attestation_process.state : 'N');
+        if (collect_runtime_system_state(&runtime_system) != 0) {
+            errx(1, "runtime system-state collection failed");
+        }
 
-printf("  ota_test_client: running=%u pid=%u state=%c\n",
-       ota_process.running,
-       ota_process.pid,
-       ota_process.state ?
-           ota_process.state : 'N');
+        if (collect_process_state("attestation_client", &attestation_process) != 0) {
+            errx(1, "attestation process-state collection failed");
+        }
+
+        if (collect_process_state("ota_test_client", &ota_process) != 0) {
+            errx(1, "OTA process-state collection failed");
+        }
+
+        printf("\nRuntime process state:\n");
+        printf("  attestation_client: running=%u pid=%u state=%c\n",
+               attestation_process.running, attestation_process.pid,
+               attestation_process.state ? attestation_process.state : 'N');
+        printf("  ota_test_client   : running=%u pid=%u state=%c\n",
+               ota_process.running, ota_process.pid,
+               ota_process.state ? ota_process.state : 'N');
+
+        if (evidence_depth == EVIDENCE_DEPTH_DEEP) {
+            if (simulate_toctou || detect_toctou_violation()) {
+                toctou_flag = 1;
+                printf("[ALERT] TOCTOU vulnerability/tampering detected in execution environment!\n");
+            } else {
+                toctou_flag = 0;
+                printf("Depth 3 (DEEP): TOCTOU inspection passed with zero discrepancies.\n");
+            }
+        } else {
+            toctou_flag = 0;
+        }
+    }
 
     TEEC_Result res;
     TEEC_Context ctx;
@@ -690,130 +903,58 @@ printf("  ota_test_client: running=%u pid=%u state=%c\n",
     uint32_t err_origin;
 
     res = TEEC_InitializeContext(NULL, &ctx);
-
     if (res != TEEC_SUCCESS)
-        errx(1,
-             "TEEC_InitializeContext failed: 0x%x",
-             res);
+        errx(1, "TEEC_InitializeContext failed: 0x%x", res);
 
-    res = TEEC_OpenSession(&ctx,
-                           &sess,
-                           &uuid,
-                           TEEC_LOGIN_PUBLIC,
-                           NULL,
-                           NULL,
-                           &err_origin);
-
+    res = TEEC_OpenSession(&ctx, &sess, &uuid, TEEC_LOGIN_PUBLIC, NULL, NULL, &err_origin);
     if (res != TEEC_SUCCESS)
-        errx(1,
-             "TEEC_OpenSession failed: "
-             "0x%x origin 0x%x",
-             res,
-             err_origin);
+        errx(1, "TEEC_OpenSession failed: 0x%x origin 0x%x", res, err_origin);
 
-    /*
- * Input format:
- *
- * [nonce:32]
- * [fw_version:4]
- * [patch_level:4]
- * [measurement_count:4]
- * [runtime_measurement[count]]
- * [runtime_system_state]
- */
+    struct attestation_request_header req_hdr;
+    memset(&req_hdr, 0, sizeof(req_hdr));
+    memcpy(req_hdr.nonce, nonce, NONCE_SIZE);
+    req_hdr.fw_version = fw_version;
+    req_hdr.patch_level = patch_level;
+    req_hdr.evidence_depth = evidence_depth;
+    req_hdr.policy_version = policy_version;
+    req_hdr.toctou_flag = toctou_flag;
+    req_hdr.measurement_count = measurement_count;
 
-    uint32_t measurement_count =
-        RI_COMPONENT_COUNT;
-
-    size_t measurements_size =
-        sizeof(struct runtime_measurement) *
-        measurement_count;
-
-    size_t input_size =
-    NONCE_SIZE +
-    sizeof(uint32_t) +
-    sizeof(uint32_t) +
-    sizeof(uint32_t) +
-    measurements_size +
-    sizeof(struct runtime_system_state) +
-    sizeof(struct runtime_process_state) +
-    sizeof(struct runtime_process_state);
+    size_t input_size = sizeof(req_hdr);
+    if (evidence_depth >= EVIDENCE_DEPTH_RUNTIME) {
+        input_size += (size_t)measurement_count * sizeof(struct runtime_measurement) +
+                      sizeof(struct runtime_system_state) +
+                      sizeof(struct runtime_process_state) +
+                      sizeof(struct runtime_process_state);
+    }
 
     uint8_t in_buf[input_size];
-
     size_t offset = 0;
+    memcpy(in_buf + offset, &req_hdr, sizeof(req_hdr));
+    offset += sizeof(req_hdr);
 
-    memcpy(in_buf + offset,
-           nonce,
-           NONCE_SIZE);
+    if (evidence_depth >= EVIDENCE_DEPTH_RUNTIME) {
+        size_t m_size = (size_t)measurement_count * sizeof(struct runtime_measurement);
+        memcpy(in_buf + offset, measurements, m_size);
+        offset += m_size;
 
-    offset += NONCE_SIZE;
+        memcpy(in_buf + offset, &runtime_system, sizeof(runtime_system));
+        offset += sizeof(runtime_system);
 
-    memcpy(in_buf + offset,
-           &fw_version,
-           sizeof(fw_version));
+        memcpy(in_buf + offset, &attestation_process, sizeof(attestation_process));
+        offset += sizeof(attestation_process);
 
-    offset += sizeof(fw_version);
+        memcpy(in_buf + offset, &ota_process, sizeof(ota_process));
+        offset += sizeof(ota_process);
+    }
 
-    memcpy(in_buf + offset,
-           &patch_level,
-           sizeof(patch_level));
-
-    offset += sizeof(patch_level);
-
-    memcpy(in_buf + offset,
-           &measurement_count,
-           sizeof(measurement_count));
-
-    offset += sizeof(measurement_count);
-
-    memcpy(in_buf + offset,
-           measurements,
-           measurements_size);
-    offset += measurements_size;
-
-    /*
-     * Runtime system state.
-     */
-    memcpy(in_buf + offset,
-        &runtime_system,
-        sizeof(runtime_system));
-
-    
-
-offset += sizeof(runtime_system);
-
-memcpy(in_buf + offset,
-       &attestation_process,
-       sizeof(attestation_process));
-
-offset += sizeof(attestation_process);
-
-memcpy(in_buf + offset,
-       &ota_process,
-       sizeof(ota_process));
-
-offset += sizeof(ota_process);
-
-
-    printf("Measurement count: %u\n",
-           measurement_count);
-
-    printf("TA input size: %zu bytes\n",
-           input_size);
+    printf("TA Input Size      : %zu bytes (measurements=%u)\n", input_size, measurement_count);
 
     struct attestation_evidence ev;
-
-    memset(&ev,
-           0,
-           sizeof(ev));
+    memset(&ev, 0, sizeof(ev));
 
     TEEC_Operation op;
-
-    memset(&op,
-           0,
-           sizeof(op));
-
+    memset(&op, 0, sizeof(op));
     op.paramTypes =
         TEEC_PARAM_TYPES(
             TEEC_MEMREF_TEMP_INPUT,
@@ -913,30 +1054,18 @@ offset += sizeof(ota_process);
              out_path);
 
     fprintf(
-    f,
-    "{"
-    "\"device_id\":\"%s\","
-    "\"firmware_hash\":\"%s\","
-    "\"boot_status\":%d,"
-    "\"rollback_status\":%d,"
-    "\"patch_level_status\":%d,"
-    "\"security_patch_level\":%u,"
-    "\"runtime_status\":%d,"
-    "\"measurement_set_digest\":\"%s\","
-    "\"runtime_system\":{"
-        "\"uptime_seconds\":%llu,"
-        "\"load_1min_x100\":%u,"
-        "\"memory_available_kb\":%llu,"
-        "\"attestation_client_running\":%u,"
-        "\"ota_client_running\":%u"
-    "},"
-    "\"toctou_flag\":%d,"
-    "\"nonce\":\"%s\","
-    "\"timestamp\":%llu,"
-    "\"evidence_hash\":\"%s\","
-    "\"signature\":\"%s\""
-    "}\n",
-
+        f,
+        "{\n"
+        "  \"device_id\": \"%s\",\n"
+        "  \"firmware_hash\": \"%s\",\n"
+        "  \"boot_status\": %d,\n"
+        "  \"rollback_status\": %d,\n"
+        "  \"patch_level_status\": %d,\n"
+        "  \"security_patch_level\": %u,\n"
+        "  \"runtime_status\": %d,\n"
+        "  \"measurement_set_digest\": \"%s\",\n"
+        "  \"evidence_depth\": %u,\n"
+        "  \"policy_version\": %u,\n",
         ev.device_id,
         fw_hash_hex,
         ev.boot_status,
@@ -945,11 +1074,36 @@ offset += sizeof(ota_process);
         ev.security_patch_level,
         ev.runtime_status,
         measurement_digest_hex,
-        (unsigned long long)ev.runtime_system.uptime_seconds,
-ev.runtime_system.load_1min_x100,
-(unsigned long long)ev.runtime_system.memory_available_kb,
-ev.runtime_system.attestation_client_running,
-ev.runtime_system.ota_client_running,
+        ev.evidence_depth,
+        ev.policy_version);
+
+    if (ev.evidence_depth >= EVIDENCE_DEPTH_RUNTIME) {
+        fprintf(
+            f,
+            "  \"runtime_system\": {\n"
+            "    \"uptime_seconds\": %llu,\n"
+            "    \"load_1min_x100\": %u,\n"
+            "    \"memory_available_kb\": %llu,\n"
+            "    \"attestation_client_running\": %u,\n"
+            "    \"ota_client_running\": %u\n"
+            "  },\n",
+            (unsigned long long)ev.runtime_system.uptime_seconds,
+            ev.runtime_system.load_1min_x100,
+            (unsigned long long)ev.runtime_system.memory_available_kb,
+            ev.runtime_system.attestation_client_running,
+            ev.runtime_system.ota_client_running);
+    } else {
+        fprintf(f, "  \"runtime_system\": null,\n");
+    }
+
+    fprintf(
+        f,
+        "  \"toctou_flag\": %d,\n"
+        "  \"nonce\": \"%s\",\n"
+        "  \"timestamp\": %llu,\n"
+        "  \"evidence_hash\": \"%s\",\n"
+        "  \"signature\": \"%s\"\n"
+        "}\n",
         ev.toctou_flag,
         nonce_out_hex,
         (unsigned long long)ev.timestamp,

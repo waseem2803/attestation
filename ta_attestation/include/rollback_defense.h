@@ -64,5 +64,7 @@ TEE_Result rollback_defense_check(
 TEE_Result rollback_defense_commit(
     uint32_t committed_version,
     uint32_t committed_patch_level);
+
+uint32_t rollback_defense_is_locked_out(void);
         
 #endif /* ROLLBACK_DEFENSE_H */

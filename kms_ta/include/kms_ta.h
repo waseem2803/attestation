@@ -14,7 +14,7 @@
 
 #define KMS_KEY_ID_SIZE         32
 #define KMS_PUBLIC_KEY_SIZE     65
-#define KMS_SIGNATURE_SIZE      128
+#define KMS_SIGNATURE_SIZE      64
 #define KMS_HASH_SIZE           32
 
 struct kms_key_info {
